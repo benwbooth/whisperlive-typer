@@ -48,7 +48,9 @@ impl Client {
 
     pub async fn run(self) -> Result<()> {
         let cancel = CancellationToken::new();
-        let notifier: Arc<dyn Notifier> = Arc::from(self.notifier);
+        // Never let a slow or missing notification server stall typing.
+        let notifier: Arc<dyn Notifier> =
+            Arc::new(crate::typer::platform::QueuedNotifier::new(self.notifier));
 
         // Connect WebSocket
         let (ws_sink, ws_stream) = websocket::connect(&self.config).await?;
@@ -199,7 +201,10 @@ impl Client {
         };
 
         cancel.cancel();
-        notifier.close();
+        {
+            let notifier = notifier.clone();
+            let _ = tokio::task::spawn_blocking(move || notifier.close()).await;
+        }
         if stopped_by_user && self.config.chime_enabled {
             let volume = self.config.chime_volume;
             let played = tokio::task::spawn_blocking(move || {
