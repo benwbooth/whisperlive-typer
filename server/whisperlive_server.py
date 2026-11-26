@@ -1,5 +1,6 @@
 """WhisperLive server launcher: caches/preloads the faster-whisper model so
 client reconnects (e.g. toggling dictation) don't reload it."""
+import json
 import os
 
 # WHISPER_DEVICE=cpu keeps Whisper off the GPU entirely. On the 7900 XTX that
@@ -7,7 +8,11 @@ import os
 # shader errors (sq_intr) and corrupted squares on screen. Hide the GPU before
 # anything loads the HIP runtime.
 device_pref = os.environ.get("WHISPER_DEVICE", "auto")
-if device_pref == "cpu":
+# WHISPER_ENGINE=whispercpp runs the model in whisper.cpp's server on Vulkan
+# (the same GPU, no ROCm): WhisperLive, its VAD and the tweaks below stay,
+# only the transcription itself goes to whisper-server over HTTP.
+engine = os.environ.get("WHISPER_ENGINE", "ctranslate2")
+if device_pref == "cpu" or engine == "whispercpp":
     os.environ["HIP_VISIBLE_DEVICES"] = "-1"
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 cpu_threads = int(os.environ.get("WHISPER_CPU_THREADS", "8"))
@@ -66,6 +71,138 @@ if backend == "faster_whisper":
         return _OrigWhisperModel(*args, **kwargs)
 
     _fwb.WhisperModel = _whisper_model
+
+    if engine == "whispercpp":
+        import io
+        import shutil
+        import subprocess
+        import types
+        import urllib.request
+        import uuid
+        import wave
+
+        from faster_whisper.vad import (SpeechTimestampsMap, VadOptions, collect_chunks,
+                                        get_speech_timestamps)
+
+        GGML = {"turbo": "large-v3-turbo", "large": "large-v3", "distil-small.en": "small.en",
+                "distil-medium.en": "medium.en", "distil-large-v2": "large-v3-turbo",
+                "distil-large-v3": "large-v3-turbo"}
+        CACHE = os.path.expanduser(os.environ.get("WHISPER_CPP_MODELS", "~/.cache/whisper-cpp"))
+        _servers = {}
+
+        def _ggml_path(name):
+            name = GGML.get(name, name)
+            if os.path.isfile(name):
+                return name
+            path = os.path.join(CACHE, "ggml-%s.bin" % name)
+            if not os.path.exists(path):
+                os.makedirs(CACHE, exist_ok=True)
+                url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-%s.bin" % name
+                print(f"Downloading {url}...", flush=True)
+                urllib.request.urlretrieve(url, path + ".part")
+                os.replace(path + ".part", path)
+            return path
+
+        class WhisperCppModel:
+            """faster-whisper's WhisperModel.transcribe(), answered by a
+            whisper-server child (one per model) on 127.0.0.1."""
+
+            def __init__(self, name):
+                exe = os.environ.get("WHISPER_CPP_SERVER") or shutil.which("whisper-server")
+                if not exe:
+                    raise RuntimeError("whisper-server (whisper.cpp) isn't installed")
+                self.port = 9190 + len(_servers)
+                env = dict(os.environ)
+                env.pop("LD_LIBRARY_PATH", None)
+                env.pop("HIP_VISIBLE_DEVICES", None)
+                self.proc = subprocess.Popen(
+                    [exe, "-m", _ggml_path(name), "--host", "127.0.0.1", "--port", str(self.port),
+                     "-t", str(cpu_threads), "-dev", os.environ.get("WHISPER_CPP_DEVICE", "0")]
+                    + (["-ng"] if device_pref == "cpu" else []),
+                    env=env, stdout=subprocess.DEVNULL, stderr=None)
+                self.url = "http://127.0.0.1:%d/inference" % self.port
+                self.multilingual = not name.endswith(".en")
+                deadline = time.monotonic() + 120
+                while True:
+                    try:
+                        urllib.request.urlopen("http://127.0.0.1:%d/" % self.port, timeout=2).read()
+                        break
+                    except Exception:
+                        if self.proc.poll() is not None or time.monotonic() > deadline:
+                            raise RuntimeError("whisper-server didn't start")
+                        time.sleep(0.3)
+                self.lock = threading.Lock()
+
+            def _post(self, audio, language, task, prompt):
+                buf = io.BytesIO()
+                w = wave.open(buf, "wb")
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes((np.clip(audio, -1, 1) * 32767).astype(np.int16).tobytes())
+                w.close()
+                fields = {"response_format": "verbose_json", "temperature": "0",
+                          "language": language or "auto", "translate": "true" if task == "translate" else "false"}
+                if prompt:
+                    fields["prompt"] = prompt
+                b = uuid.uuid4().hex
+                body = b"".join(b"--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                                % (b.encode(), k.encode(), v.encode()) for k, v in fields.items())
+                body += (b"--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
+                         b"Content-Type: audio/wav\r\n\r\n" % b.encode()) + buf.getvalue() + \
+                        b"\r\n--%s--\r\n" % b.encode()
+                req = urllib.request.Request(self.url, data=body, headers={
+                    "Content-Type": "multipart/form-data; boundary=" + b})
+                with self.lock:
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        return json.loads(r.read())
+
+            def transcribe(self, audio, initial_prompt=None, language=None, task="transcribe",
+                           vad_filter=False, vad_parameters=None, **_):
+                audio = np.asarray(audio, dtype=np.float32)
+                duration = len(audio) / 16000
+                speech_chunks = None
+                if vad_filter:
+                    opts = vad_parameters if isinstance(vad_parameters, VadOptions) else \
+                        VadOptions(**(vad_parameters or {}))
+                    speech_chunks = get_speech_timestamps(audio, opts)
+                    chunks, _meta = collect_chunks(audio, speech_chunks)
+                    audio = np.concatenate(chunks, axis=0)
+                    logging.info("VAD filter removed %.3fs of audio", duration - len(audio) / 16000)
+                if audio.shape[0] == 0:
+                    return None, None
+                d = self._post(audio, language, task, initial_prompt)
+                ts = SpeechTimestampsMap(speech_chunks, 16000) if speech_chunks else None
+                segs = []
+                for i, sg in enumerate(d.get("segments") or []):
+                    start, end = float(sg.get("start", 0)), float(sg.get("end", 0))
+                    if ts:
+                        start, end = ts.get_original_time(start), ts.get_original_time(end)
+                    segs.append(types.SimpleNamespace(
+                        id=i, seek=0, start=start, end=end, text=sg.get("text", ""), tokens=sg.get("tokens", []),
+                        temperature=sg.get("temperature", 0.0), avg_logprob=sg.get("avg_logprob", 0.0),
+                        compression_ratio=1.0, no_speech_prob=sg.get("no_speech_prob", 0.0), words=None))
+                lang = d.get("language") or language or "en"
+                info = types.SimpleNamespace(
+                    language=lang, language_probability=d.get("detected_language_probability", 1.0),
+                    duration=duration, duration_after_vad=len(audio) / 16000,
+                    all_language_probs=list((d.get("language_probabilities") or {}).items()) or None,
+                    transcription_options=None, vad_options=None)
+                return segs, info
+
+        def _cached_create_model(self, device):
+            key = (self.model_size_or_path, "whispercpp")
+            with _model_cache_lock:
+                cached = _servers.get(key)
+                if cached is None:
+                    started = time.monotonic()
+                    cached = _servers[key] = WhisperCppModel(self.model_size_or_path)
+                    logging.info(f"Started whisper.cpp for {key[0]} in {time.monotonic() - started:.1f}s")
+                else:
+                    logging.info(f"Reusing whisper.cpp for {key[0]}")
+                self.transcriber = cached
+
+        ServeClientFasterWhisper.create_model = _cached_create_model
 
     # After a sentence is committed, the buffer often keeps a ~0.2 s sliver
     # of VAD padding before the silence. Whisper turns that sliver into a
@@ -132,8 +269,10 @@ if backend == "faster_whisper":
     if preload:
         # torch is CPU-only; CTranslate2 is the ROCm build.
         import ctranslate2
-        device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
-        if device == "cuda":
+        device = "cuda" if engine != "whispercpp" and ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        if engine == "whispercpp":
+            device, compute_type = "vulkan", "whisper.cpp"
+        elif device == "cuda":
             compute_type = "float16"
         else:
             compute_type = "int8"
@@ -156,7 +295,7 @@ if backend == "faster_whisper":
         segments, _ = stub.transcriber.transcribe(
             np.zeros(16000, dtype=np.float32), language="en", vad_filter=False
         )
-        list(segments)
+        list(segments or [])
         print("Model ready")
 
 print(f"Starting WhisperLive server on port {port} with backend {backend}")

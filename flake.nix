@@ -417,6 +417,19 @@ EOF
                 '';
               };
 
+              engine = mkOption {
+                type = types.enum [ "whispercpp" "ctranslate2" ];
+                default = "whispercpp";
+                description = ''
+                  What runs the model. "whispercpp": whisper.cpp's server on
+                  Vulkan (~0.1 s per pass with small on the 7900 XTX, ~0.5 GB
+                  VRAM). "ctranslate2": faster-whisper on ROCm. ROCm compute
+                  beside the desktop on the same card flickered and corrupted
+                  the screen during dictation (2026-11-26) and hung MES before,
+                  so ROCm stays out unless asked for.
+                '';
+              };
+
               cpuThreads = mkOption {
                 type = types.int;
                 default = 8;
@@ -454,6 +467,9 @@ EOF
                 WHISPER_PORT = toString cfg.server.port;
                 WHISPER_PRELOAD_MODEL = cfg.server.model;
                 WHISPER_DEVICE = cfg.server.device;
+                WHISPER_ENGINE = cfg.server.engine;
+                WHISPER_CPP_SERVER = "${pkgs.whisper-cpp-vulkan}/bin/whisper-server";
+                WHISPER_CPP_MODELS = "/var/cache/whisper-cpp";
                 WHISPER_CPU_THREADS = toString cfg.server.cpuThreads;
                 HSA_OVERRIDE_GFX_VERSION = "11.0.0";
               };
@@ -462,6 +478,7 @@ EOF
                 Type = "simple";
                 ExecStart = "${self.packages.${system}.whisperlive-server}/bin/whisperlive-server";
                 Restart = "on-failure";
+                CacheDirectory = "whisper-cpp";
                 # GPU access
                 SupplementaryGroups = [ "video" "render" ];
                 # The GPU reads host buffers mapped straight from this
