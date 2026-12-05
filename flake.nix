@@ -314,14 +314,10 @@ EOF
           paths = [ whisper-typer-unwrapped whisper-toggle ];
           nativeBuildInputs = [ pkgs.makeWrapper ];
           postBuild = ''
+            # (ydotoold's socket, notifications and PulseAudio are spoken to
+            # in process: no tools on PATH.)
             wrapProgram $out/bin/whisper-typer \
-              --set YDOTOOL_SOCKET /run/ydotoold/socket \
-              --prefix PATH : ${pkgs.lib.makeBinPath [
-                pkgs.ydotool
-                pkgs.libnotify
-                pkgs.pulseaudio  # provides pactl for --list-devices
-                pkgs.glib        # provides gdbus for closing notifications
-              ]}
+              --set YDOTOOL_SOCKET /run/ydotoold/socket
           '';
           meta = whisper-typer-unwrapped.meta;
         };
