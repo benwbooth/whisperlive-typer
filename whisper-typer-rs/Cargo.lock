@@ -1361,6 +1361,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",
+ "zbus",
 ]
 
 [[package]]

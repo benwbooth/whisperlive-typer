@@ -87,16 +87,7 @@ fn check_software_mute() -> bool {
 }
 
 fn check_mute_linux() -> bool {
-    let result = Command::new("pactl")
-        .args(["get-source-mute", "@DEFAULT_SOURCE@"])
-        .output();
-    match result {
-        Ok(output) if output.status.success() => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_lowercase();
-            stdout.contains("yes")
-        }
-        _ => false,
-    }
+    crate::pulse::default_source_muted().unwrap_or(false)
 }
 
 fn check_mute_macos() -> bool {

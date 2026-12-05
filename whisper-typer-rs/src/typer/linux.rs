@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -67,7 +66,30 @@ pub(crate) fn parse_combo(codes: &HashMap<&'static str, u16>, combo: &str) -> Op
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// Keyboard input using ydotool (Linux/Wayland).
+/// An ASCII character's key on a US layout: (evdev code, needs Shift).
+fn ascii_key(ch: char) -> Option<(u16, bool)> {
+    const ROW: &str = "1234567890";
+    const SHIFTED: &str = "!@#$%^&*()";
+    let letters = "qwertyuiopasdfghjklzxcvbnm";
+    let letter_codes = [16u16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35, 36, 37, 38, 44, 45, 46, 47, 48, 49, 50];
+    if let Some(i) = letters.find(ch.to_ascii_lowercase()) {
+        return Some((letter_codes[i], ch.is_ascii_uppercase()));
+    }
+    if let Some(i) = ROW.find(ch) { return Some((2 + i as u16, false)); }
+    if let Some(i) = SHIFTED.find(ch) { return Some((2 + i as u16, true)); }
+    Some(match ch {
+        ' ' => (57, false), '\n' => (28, false), '\t' => (15, false),
+        '-' => (12, false), '_' => (12, true), '=' => (13, false), '+' => (13, true),
+        '[' => (26, false), '{' => (26, true), ']' => (27, false), '}' => (27, true),
+        ';' => (39, false), ':' => (39, true), '\'' => (40, false), '"' => (40, true),
+        '`' => (41, false), '~' => (41, true), '\\' => (43, false), '|' => (43, true),
+        ',' => (51, false), '<' => (51, true), '.' => (52, false), '>' => (52, true),
+        '/' => (53, false), '?' => (53, true),
+        _ => return None,
+    })
+}
+
+/// Keyboard input through ydotoold's socket (Linux/Wayland), in process.
 pub struct YdotoolTyper {
     socket_path: String,
     dry_run: bool,
@@ -90,24 +112,34 @@ impl YdotoolTyper {
         }
     }
 
-    fn run_ydotool(&self, args: &[&str]) {
+    /// Sends input events to ydotoold's socket in process (no ydotool
+    /// CLI): each key event a `struct input_event`, followed by a SYN.
+    /// `keys`: (code, pressed).
+    fn send_events(&self, keys: &[(u16, bool)]) {
         if self.dry_run {
-            info!("[DRY RUN] Would execute: ydotool {}", args.join(" "));
+            info!("[DRY RUN] Would send {} key events to ydotoold", keys.len());
             return;
         }
-        let result = Command::new("ydotool")
-            .args(args)
-            .env("YDOTOOL_SOCKET", &self.socket_path)
-            .output();
-        match result {
-            Ok(output) if !output.status.success() => {
-                warn!(
-                    "ydotool error: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            Err(e) => warn!("ydotool not found: {e}"),
-            _ => {}
+        let sock = match std::os::unix::net::UnixDatagram::unbound() {
+            Ok(s) => s,
+            Err(e) => { warn!("ydotoold: {e}"); return; }
+        };
+        if let Err(e) = sock.connect(&self.socket_path) {
+            warn!("ydotoold isn't answering at {}: {e}", self.socket_path);
+            return;
+        }
+        let event = |ty: u16, code: u16, value: i32| -> [u8; 24] {
+            let mut b = [0u8; 24];
+            b[16..18].copy_from_slice(&ty.to_ne_bytes());
+            b[18..20].copy_from_slice(&code.to_ne_bytes());
+            b[20..24].copy_from_slice(&value.to_ne_bytes());
+            b
+        };
+        for (i, &(code, down)) in keys.iter().enumerate() {
+            let _ = sock.send(&event(1, code, down as i32)); // EV_KEY
+            let _ = sock.send(&event(0, 0, 0)); // EV_SYN / SYN_REPORT
+            let ms = if down { self.key_hold } else if i + 1 < keys.len() { self.key_delay } else { 0 };
+            if ms > 0 { std::thread::sleep(Duration::from_millis(ms as u64)); }
         }
     }
 
@@ -120,20 +152,9 @@ impl YdotoolTyper {
 
         info!("Sending keys: {combo}");
 
-        let mut key_args = Vec::new();
-        for &code in &codes {
-            key_args.push(format!("{code}:1"));
-        }
-        for &code in codes.iter().rev() {
-            key_args.push(format!("{code}:0"));
-        }
-
-        let delay_arg = format!("--key-delay={}", self.key_delay);
-        let hold_arg = format!("--key-hold={}", self.key_hold);
-        let mut args: Vec<&str> = vec!["key", &delay_arg, &hold_arg, "--clearmodifiers"];
-        let key_arg_refs: Vec<&str> = key_args.iter().map(|s| s.as_str()).collect();
-        args.extend_from_slice(&key_arg_refs);
-        self.run_ydotool(&args);
+        let mut keys: Vec<(u16, bool)> = codes.iter().map(|&c| (c, true)).collect();
+        keys.extend(codes.iter().rev().map(|&c| (c, false)));
+        self.send_events(&keys);
     }
 }
 
@@ -143,32 +164,29 @@ impl Typer for YdotoolTyper {
             return;
         }
         info!("Typing: {text:?}");
-        let delay_arg = format!("--key-delay={}", self.key_delay);
-        let hold_arg = format!("--key-hold={}", self.key_hold);
-        self.run_ydotool(&["type", &delay_arg, &hold_arg, "--clearmodifiers", "--", text]);
+        // ydotool type's US layout: each ASCII character as its key, Shift
+        // where it needs it; others can't be typed this way (as with ydotool).
+        let mut keys = Vec::new();
+        for ch in text.chars() {
+            match ascii_key(ch) {
+                Some((code, shift)) => {
+                    if shift { keys.push((42, true)); }
+                    keys.push((code, true));
+                    keys.push((code, false));
+                    if shift { keys.push((42, false)); }
+                }
+                None => warn!("can't type {ch:?} through ydotoold"),
+            }
+        }
+        self.send_events(&keys);
     }
 
     fn backspace(&self, count: usize) {
         if count == 0 {
             return;
         }
-        let batch_size = 32;
-        let mut remaining = count;
-        let delay_arg = format!("--key-delay={}", self.key_delay);
-        let hold_arg = format!("--key-hold={}", self.key_hold);
-        while remaining > 0 {
-            let batch = remaining.min(batch_size);
-            let mut key_events = Vec::with_capacity(batch * 2);
-            for _ in 0..batch {
-                key_events.push("14:1".to_string());
-                key_events.push("14:0".to_string());
-            }
-            let mut args: Vec<&str> = vec!["key", &delay_arg, &hold_arg, "--clearmodifiers"];
-            let refs: Vec<&str> = key_events.iter().map(|s| s.as_str()).collect();
-            args.extend_from_slice(&refs);
-            self.run_ydotool(&args);
-            remaining -= batch;
-        }
+        let keys: Vec<(u16, bool)> = (0..count).flat_map(|_| [(14, true), (14, false)]).collect();
+        self.send_events(&keys);
     }
 
     fn send_keys(&self, keys_str: &str) {
@@ -197,7 +215,7 @@ const POPUP_SETTLE: Duration = Duration::from_millis(750);
 
 const NOTIFY_ICON: &str = "audio-input-microphone";
 
-/// Desktop notifications using notify-send (freedesktop).
+/// Desktop notifications over D-Bus (freedesktop).
 pub struct LinuxNotifier {
     /// Current notification id and when its popup was first shown.
     state: Mutex<Option<(u32, Instant)>>,
@@ -224,42 +242,56 @@ fn wait_for_settle(shown_at: Instant) {
     }
 }
 
+/// org.freedesktop.Notifications.Notify (replacing `replaces` when not 0);
+/// the id. In process over zbus, on a small runtime of its own (called from
+/// plain threads).
+fn notify_call(message: &str, replaces: u32, expire: i32) -> Option<u32> {
+    let rt = notify_runtime()?;
+    rt.block_on(async {
+        let c = zbus::Connection::session().await.ok()?;
+        let hints: HashMap<&str, zbus::Variant> = HashMap::new();
+        let m = c.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"), "Notify",
+            &("Whisper Typer", replaces, NOTIFY_ICON, message, "", Vec::<&str>::new(), hints, expire)).await.ok()?;
+        m.body().deserialize::<u32>().ok()
+    })
+}
+
+fn notify_close(id: u32) {
+    let Some(rt) = notify_runtime() else { return };
+    rt.block_on(async {
+        if let Ok(c) = zbus::Connection::session().await {
+            let _ = c.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"), "CloseNotification", &(id,)).await;
+        }
+    });
+}
+
+fn notify_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| tokio::runtime::Builder::new_current_thread().enable_all().build().ok()).as_ref()
+}
+
 impl Notifier for LinuxNotifier {
     fn show(&self, message: &str, persistent: bool) {
         let mut state = self.state.lock().unwrap();
-        let mut cmd_args = vec![
-            "--app-name=Whisper Typer".to_string(),
-            format!("--icon={NOTIFY_ICON}"),
-            "--print-id".to_string(),
-        ];
-        if persistent {
-            cmd_args.push("--expire-time=0".to_string());
-        }
         let mut shown_at = Instant::now();
+        let mut replaces = 0;
         if let Some((id, prev_shown_at)) = *state {
             wait_for_settle(prev_shown_at);
-            cmd_args.push(format!("--replace-id={id}"));
+            replaces = id;
             // Replacing keeps the same popup; its settle time still counts.
             shown_at = prev_shown_at;
         }
-        cmd_args.push(message.to_string());
-
-        let result = Command::new("notify-send").args(&cmd_args).output();
-
-        if let Ok(output) = result {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Ok(id) = stdout.trim().parse::<u32>() {
-                    // A different id means a fresh popup was created.
-                    if state.map(|(old, _)| old) != Some(id) {
-                        shown_at = Instant::now();
-                    }
-                    *state = Some((id, shown_at));
-                    let id_path = notification_id_path();
-                    let _ = std::fs::create_dir_all(id_path.parent().unwrap());
-                    let _ = std::fs::write(&id_path, id.to_string());
-                }
+        if let Some(id) = notify_call(message, replaces, if persistent { 0 } else { -1 }) {
+            // A different id means a fresh popup was created.
+            if state.map(|(old, _)| old) != Some(id) {
+                shown_at = Instant::now();
             }
+            *state = Some((id, shown_at));
+            let id_path = notification_id_path();
+            let _ = std::fs::create_dir_all(id_path.parent().unwrap());
+            let _ = std::fs::write(&id_path, id.to_string());
         }
     }
 
@@ -269,24 +301,8 @@ impl Notifier for LinuxNotifier {
             wait_for_settle(shown_at);
             // Belt and braces: replace with a near-instant expiry first, so
             // the popup clears on its own even if the explicit close is lost.
-            let _ = Command::new("notify-send")
-                .args([
-                    "--app-name=Whisper Typer",
-                    &format!("--icon={NOTIFY_ICON}"),
-                    "--expire-time=1",
-                    &format!("--replace-id={id}"),
-                    "Stopped",
-                ])
-                .output();
-            let _ = Command::new("gdbus")
-                .args([
-                    "call", "--session",
-                    "--dest", "org.freedesktop.Notifications",
-                    "--object-path", "/org/freedesktop/Notifications",
-                    "--method", "org.freedesktop.Notifications.CloseNotification",
-                    &id.to_string(),
-                ])
-                .output();
+            let _ = notify_call("Stopped", id, 1);
+            notify_close(id);
             *state = None;
         }
         let _ = std::fs::remove_file(notification_id_path());

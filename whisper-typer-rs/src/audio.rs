@@ -1,4 +1,3 @@
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -30,38 +29,10 @@ pub struct AudioDeviceInfo {
     pub sample_rate: u32,
 }
 
-/// List available audio input devices.
-///
-/// libpulse's async introspection API is overkill for this single use case
-/// (one-shot listing for `--list-devices`), so we shell out to `pactl`.
+/// List available audio input devices (libpulse introspection, in process).
 pub fn list_devices() -> Result<Vec<AudioDeviceInfo>> {
-    let output = Command::new("pactl")
-        .args(["list", "short", "sources"])
-        .output()
-        .context("failed to run `pactl list short sources` (is PulseAudio/PipeWire running?)")?;
-    if !output.status.success() {
-        bail!(
-            "pactl list short sources failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut devices = Vec::new();
-    for (i, line) in stdout.lines().enumerate() {
-        // Format: "<index>\t<name>\t<driver>\t<sample_spec>\t<state>"
-        // sample_spec example: "s16le 2ch 44100Hz"
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 4 {
-            continue;
-        }
-        let name = parts[1].to_string();
-        let sample_rate = parts[3]
-            .split_whitespace()
-            .find_map(|tok| tok.strip_suffix("Hz").and_then(|s| s.parse::<u32>().ok()))
-            .unwrap_or(0);
-        devices.push(AudioDeviceInfo { index: i, name, sample_rate });
-    }
-    Ok(devices)
+    let sources = crate::pulse::sources()?;
+    Ok(sources.into_iter().enumerate().map(|(index, (name, sample_rate))| AudioDeviceInfo { index, name, sample_rate }).collect())
 }
 
 /// Resolve a user-supplied device query string to an AudioDevice.
