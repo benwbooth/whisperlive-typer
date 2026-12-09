@@ -1,0 +1,13 @@
+# benOS tile manifest (flake.nix equivalent)
+def build {out src} -> None
+  import shutil
+  dst = $out / share / whisperlive-typer
+  dst.parent.mkdir parents=True exist_ok=True
+  _ = shutil.copytree $src $dst symlinks=True ignore=(shutil.ignore_patterns ".git" ".venv" "__pycache__")
+
+def tile {pkgs} =
+  name = whisperlive-typer
+  description = "WhisperLive Typer - Speech-to-text typing with ROCm backend"
+  kind = python
+  inputs = [$pkgs.uv]
+  inherit build
