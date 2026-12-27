@@ -13,7 +13,10 @@ def normalize_text(text):
     ).strip()
 
 
-FINALIZE_AFTER_SILENCE_S = 1.0
+FINALIZE_AFTER_SILENCE_S = 1.6
+STALL_FINALIZE_S = 3.5
+STALL_MIN_SILENCE_S = 0.6
+ECHO_BOUNDARY_WINDOW_S = 0.5
 COMMIT_COMPLETED_AFTER_S = 15.0
 
 
@@ -24,6 +27,26 @@ def _common_words(a, b):
             break
         n += 1
     return n
+
+
+def is_boundary_echo(prev_finalized, candidate):
+    """True when candidate is a tail echo of the just-finalized utterance.
+
+    When a cut point lands slightly inside the tail of the last word, Whisper
+    re-decodes that tail ("work." right after "Ultimately everything should
+    just work."). Match normalized word suffixes (1 to 4 words) so exact
+    duplicates and short tail echoes are dropped.
+    """
+    prev_words = normalize_text(prev_finalized).split()
+    cand_words = normalize_text(candidate).split()
+    if not prev_words or not cand_words:
+        return False
+    if cand_words == prev_words:
+        return True
+    if len(cand_words) <= 4 and len(cand_words) <= len(prev_words):
+        if prev_words[-len(cand_words):] == cand_words:
+            return True
+    return False
 
 
 def choose_display(shown, prev_hyp, new):
@@ -100,6 +123,7 @@ class ServeClientBase(object):
         self.last_pending_segment = None
         self.exit = False
         self.same_output_count = 0
+        self.same_output_since = None
         self.transcript = []
         self.end_time_for_same_output = None
         self.translation_queue = translation_queue
@@ -155,6 +179,7 @@ class ServeClientBase(object):
                         self.prev_out = ""
                         self.last_pending_segment = None
                         self.same_output_count = 0
+                        self.same_output_since = None
                         self.end_time_for_same_output = None
                         self.send_transcription_to_client(self.prepare_segments())
                     time.sleep(0.25)    # wait for voice activity, result is None when no voice activity
@@ -406,6 +431,7 @@ class ServeClientBase(object):
             self.prev_out = ""
             self.last_pending_segment = None
             self.same_output_count = 0
+            self.same_output_since = None
             self.end_time_for_same_output = None
             return None
 
@@ -475,6 +501,25 @@ class ServeClientBase(object):
             if finalized_texts:
                 # The old pending line was just committed; this is a new one.
                 self.current_out = hyp
+            elif (
+                self.text
+                and self.last_segment_end > 0
+                and pending_start <= self.last_segment_end + ECHO_BOUNDARY_WINDOW_S
+                and is_boundary_echo(self.text[-1], hyp)
+            ):
+                # Suppress boundary tail echoes before they flicker onto screen;
+                # if silence follows, drop the leftover audio immediately. If the
+                # speaker actually continues ("work" -> "work on X"), the longer
+                # hypothesis is no longer a suffix and appears cleanly.
+                self.current_out = ""
+                trailing_sil = getattr(self, "trailing_silence_s", None)
+                if trailing_sil is None:
+                    trailing_sil = max(0.0, duration - self.get_segment_end(segments[-1]))
+                if trailing_sil >= FINALIZE_AFTER_SILENCE_S:
+                    offset = duration
+                    logging.info(
+                        f"  Dropping boundary echo tail: '{hyp}' (after '{self.text[-1]}')"
+                    )
             else:
                 self.current_out = choose_display(self.prev_out, self.prev_hyp, hyp)
             self.prev_hyp = hyp
@@ -513,52 +558,103 @@ class ServeClientBase(object):
                 f"avg_logprob={self.get_segment_avg_logprob(segments[-1]):.2f}"
             )
 
-        # Handle repeated output logic (stall detection)
+        # Handle repeated output logic (wall-clock stall detection, so fast
+        # GPU/Vulkan inference doesn't finalize mid-sentence in <1 s).
+        latest_seg_end = self.get_segment_end(segments[-1])
+        now_mono = time.monotonic()
         if self.current_out.strip() == self.prev_out.strip() and self.current_out != '':
             self.same_output_count += 1
+            if self.same_output_since is None:
+                self.same_output_since = now_mono
             if self.end_time_for_same_output is None:
-                self.end_time_for_same_output = self.get_segment_end(segments[-1])
+                self.end_time_for_same_output = latest_seg_end
+            else:
+                # Never keep a stale, shorter end timestamp from an earlier pass;
+                # advancing by an old timestamp leaves spoken audio in the buffer
+                # and causes echo typing on the next pass.
+                self.end_time_for_same_output = max(self.end_time_for_same_output, latest_seg_end)
             time.sleep(0.1)
         else:
             self.same_output_count = 0
+            self.same_output_since = None
             self.end_time_for_same_output = None
 
-        # Finalize once the speaker has stopped: about a second of silence
-        # after the last word. Re-decoding the same finished speech only
-        # rewrites it (and gives Whisper silence to invent text from).
+        # Finalize once the speaker has stopped: sustained silence after the
+        # last word. Re-decoding the same finished speech only rewrites it
+        # (and gives Whisper silence to invent text from).
         trailing_silence = getattr(self, "trailing_silence_s", None)
         if trailing_silence is None:
-            trailing_silence = duration - self.get_segment_end(segments[-1])
+            trailing_silence = max(0.0, duration - latest_seg_end)
+        # Require at least one confirmation pass (or extra silence) so a
+        # single-pass flicker or leftover audio sliver never finalizes on sight.
         settled = (
             self.current_out != ''
             and not finalized_texts
             and trailing_silence >= FINALIZE_AFTER_SILENCE_S
+            and (
+                self.same_output_count >= 1
+                or trailing_silence >= FINALIZE_AFTER_SILENCE_S + 0.5
+            )
         )
-        if settled and self.end_time_for_same_output is None:
-            self.end_time_for_same_output = self.get_segment_end(segments[-1])
+        stalled = (
+            self.current_out != ''
+            and not finalized_texts
+            and self.same_output_since is not None
+            and (now_mono - self.same_output_since) >= STALL_FINALIZE_S
+            and trailing_silence >= STALL_MIN_SILENCE_S
+        )
+        if (settled or stalled) and self.end_time_for_same_output is None:
+            self.end_time_for_same_output = latest_seg_end
 
-        # If the same incomplete segment is repeated too many times, finalize it
-        if self.same_output_count > self.same_output_threshold or settled:
+        # Finalize when the speaker has paused long enough (or output stalled).
+        if settled or stalled:
             last_no_speech = self.get_segment_no_speech_prob(segments[-1])
             last_avg_logprob = self.get_segment_avg_logprob(segments[-1])
 
-            # Don't finalize repeated low-confidence output (likely hallucination).
+            # When settled on trailing silence, everything up to the current
+            # buffer end is finished speech + silence. Advance to `duration` so
+            # no tail of the last word remains in the buffer to echo next pass.
+            if settled:
+                finalize_offset = duration
+            else:
+                finalize_offset = min(duration, max(self.end_time_for_same_output, latest_seg_end))
+
+            seg_start = self.timestamp_offset + self.get_segment_start(segments[0])
+            near_prev_boundary = (
+                self.last_segment_end > 0
+                and seg_start <= self.last_segment_end + ECHO_BOUNDARY_WINDOW_S
+            )
+            is_echo = (
+                bool(self.text)
+                and (
+                    self.text[-1].strip().lower() == self.current_out.strip().lower()
+                    or (near_prev_boundary and is_boundary_echo(self.text[-1], self.current_out))
+                )
+            )
+
+            # Don't finalize repeated low-confidence output (likely hallucination)
+            # or boundary echoes of the utterance we just finalized.
             if not self.segment_passes_filters(segments[-1]):
                 logging.info(
                     f"  Skipping repeated low-confidence segment: '{self.current_out}' "
                     f"no_speech_prob={last_no_speech:.2f} avg_logprob={last_avg_logprob:.2f}"
                 )
-                offset = min(duration, self.end_time_for_same_output)
-            elif not self.text or self.text[-1].strip().lower() != self.current_out.strip().lower():
-                # Finalize the repeated pending segment
+                offset = finalize_offset
+            elif is_echo:
+                logging.info(
+                    f"  Skipping boundary echo segment: '{self.current_out}' "
+                    f"(after '{self.text[-1]}')"
+                )
+                offset = finalize_offset
+            else:
+                # Finalize the pending segment
                 self.text.append(self.current_out)
                 finalized_texts.append(self.current_out)
 
                 with self.lock:
-                    seg_start = self.timestamp_offset
-                    seg_end = self.timestamp_offset + min(duration, self.end_time_for_same_output)
+                    seg_end = self.timestamp_offset + finalize_offset
                     completed_segment = self.format_segment(
-                        seg_start, seg_end, self.current_out, completed=True,
+                        self.timestamp_offset, seg_end, self.current_out, completed=True,
                         no_speech_prob=last_no_speech,
                         avg_logprob=self.get_segment_avg_logprob(segments[-1]),
                     )
@@ -571,11 +667,12 @@ class ServeClientBase(object):
                         except queue.Full:
                             logging.warning("Translation queue is full, skipping segment")
 
-                offset = min(duration, self.end_time_for_same_output)
-                logging.info(f"  Finalized repeated segment: '{self.current_out}'")
+                offset = finalize_offset
+                logging.info(f"  Finalized segment (settled={settled}, stalled={stalled}): '{self.current_out}'")
 
             self.current_out = ''
             self.same_output_count = 0
+            self.same_output_since = None
             last_segment = None
             self.last_pending_segment = None
             # The finalized line must not be held as "shown" for the next one.

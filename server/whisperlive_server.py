@@ -173,13 +173,20 @@ if backend == "faster_whisper":
                     return None, None
                 d = self._post(audio, language, task, initial_prompt)
                 ts = SpeechTimestampsMap(speech_chunks, 16000) if speech_chunks else None
+                import re
                 segs = []
                 for i, sg in enumerate(d.get("segments") or []):
+                    text = sg.get("text", "")
+                    # Drop whisper.cpp non-speech markers like [BLANK_AUDIO],
+                    # [MUSIC], (silence) so they never leak into pending text.
+                    stripped = text.strip()
+                    if not stripped or re.fullmatch(r"[\[\(][^\]\)]+[\]\)]", stripped):
+                        continue
                     start, end = float(sg.get("start", 0)), float(sg.get("end", 0))
                     if ts:
                         start, end = ts.get_original_time(start), ts.get_original_time(end)
                     segs.append(types.SimpleNamespace(
-                        id=i, seek=0, start=start, end=end, text=sg.get("text", ""), tokens=sg.get("tokens", []),
+                        id=i, seek=0, start=start, end=end, text=text, tokens=sg.get("tokens", []),
                         temperature=sg.get("temperature", 0.0), avg_logprob=sg.get("avg_logprob", 0.0),
                         compression_ratio=1.0, no_speech_prob=sg.get("no_speech_prob", 0.0), words=None))
                 lang = d.get("language") or language or "en"
