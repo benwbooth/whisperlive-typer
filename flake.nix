@@ -473,7 +473,11 @@ EOF
               serviceConfig = {
                 Type = "simple";
                 ExecStart = "${self.packages.${system}.whisperlive-server}/bin/whisperlive-server";
-                Restart = "on-failure";
+                # Always restart (even on SIGTERM from earlyoom) and protect
+                # from OOM kills so dictation doesn't stay dead after pressure.
+                Restart = "always";
+                RestartSec = 2;
+                OOMScoreAdjust = -500;
                 CacheDirectory = "whisper-cpp";
                 # GPU access
                 SupplementaryGroups = [ "video" "render" ];
